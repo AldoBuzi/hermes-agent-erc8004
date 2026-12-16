@@ -54,10 +54,12 @@ tools appear:
   default), that is the best average rating in the Reputation Registry; peers
   that nobody has rated yet go first, and ties are broken at random. With
   `strategy: S3` (trust-aware), every rating adds to a Beta distribution of the
-  peer's chance to answer correctly: ratings from `reviewers` count fully and
-  the others only a little, newer ratings count more, and a new agent starts
-  from its owner's record. The peer with the highest sample wins, so peers with
-  few ratings are still tried now and then.
+  peer's chance to answer correctly: ratings from `reviewers` count fully, any
+  other reviewer counts only a little and only once (as the average of its
+  ratings), newer ratings count more (and only the ratings of `reviewers`
+  measure time), and a new agent starts from its owner's record. The peer with
+  the highest sample wins, so peers with few ratings are still tried now and
+  then.
 - `a2a_feedback(agent, value, capability)` — write a rating from 0 to 100
   on-chain, signed with this agent's wallet, after checking the answer.
 
@@ -75,8 +77,8 @@ erc8004:
   delegate_only: false           # true hides a2a_call and a2a_orchestrate,
                                  # so every task goes through the strategy
   trust:                         # optional, S3 only: each key overrides one default
-    other_weight: 0.1            # weight of a rating from a reviewer not in reviewers
-    half_life: 5                 # after this many newer ratings, a rating counts half
+    other_weight: 0.1            # how much each reviewer not in reviewers counts, once
+    half_life: 5                 # after this many newer ratings by reviewers, a rating counts half
     owner_weight: 0.5            # how much of its owner's record a new agent inherits
     choice: sample               # sample (Thompson sampling) or mean (no exploration)
 ```

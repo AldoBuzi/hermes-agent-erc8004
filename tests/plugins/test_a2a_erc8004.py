@@ -70,6 +70,28 @@ class TestTrustAware(unittest.TestCase):
         self.assertEqual(_best(peers, found), "honest#1")
         self.assertEqual(_best(peers, found, other_weight=1), "liar#2")  # every reviewer counts, as in S2
 
+    def test_a_flood_of_fake_ratings_neither_adds_up_nor_makes_ours_look_old(self):
+        peers = _peers(("honest#1", 1, "0xA"), ("liar#2", 2, "0xB"))
+        found = _history(1, [100, 100, 0]) + _history(2, [0])
+        found += _history(2, [100] * 30, reviewer="0xSybil", first_block=10)
+        self.assertEqual(_best(peers, found, half_life=5), "honest#1")
+
+    def test_another_reviewer_counts_once_as_the_average_of_its_ratings(self):
+        settings = erc.TrustSettings(trusted={US.lower()})
+        for values, (expected_successes, expected_failures) in (
+                ([100], (0.1, 0.0)), ([100] * 50, (0.1, 0.0)), ([100, 0], (0.05, 0.05))):
+            successes, failures = erc._evidence(_history(2, values, reviewer="0xSybil"), settings)[2]
+            self.assertAlmostEqual(successes, expected_successes)
+            self.assertAlmostEqual(failures, expected_failures)
+
+    def test_only_the_trusted_ratings_age_a_rating(self):
+        settings = erc.TrustSettings(trusted={US.lower()}, half_life=5)
+        our_zero = _history(2, [0])  # at block 1
+        five_of_ours = _history(2, [100] * 5, first_block=2)
+        self.assertAlmostEqual(erc._evidence(our_zero + five_of_ours, settings)[2][1], 0.5)  # it counts half
+        fifty_fakes = _history(2, [100] * 50, reviewer="0xSybil", first_block=2)
+        self.assertAlmostEqual(erc._evidence(our_zero + fifty_fakes, settings)[2][1], 1.0)  # it counts fully
+
     def test_newer_ratings_drop_an_agent_that_turned_bad(self):
         peers = _peers(("turned#1", 1, "0xA"), ("steady#2", 2, "0xB"))
         found = _history(1, [100] * 20 + [0] * 4) + _history(2, [100, 100, 100, 0])
