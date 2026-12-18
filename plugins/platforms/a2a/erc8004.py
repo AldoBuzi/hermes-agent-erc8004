@@ -23,8 +23,8 @@ after a task. With an ``erc8004`` section in config.yaml:
       strategy: S2                    # S2 (the default) or S3, see below
       delegate_only: false            # true hides a2a_call and a2a_orchestrate: every task uses the strategy
       trust:                          # optional, S3 only: each key overrides one default
-        other_weight: 0.1             # the weight of a rating from a reviewer not in reviewers
-        half_life: 5                  # after this many newer ratings, a rating counts half; null: off
+        other_weight: 0.1             # how much each reviewer not in reviewers counts, once, as its average
+        half_life: 5                  # after this many newer ratings by reviewers, it counts half; null: off
         owner_weight: 0.5             # how much of its owner's record a new agent inherits; 0: off
         choice: sample                # sample (Thompson sampling) or mean (no exploration)
 
@@ -34,10 +34,11 @@ The two strategies:
   nobody has rated yet go first.
 - S3, trust-aware: every rating, read from the NewFeedback events, adds to a Beta
   distribution of the peer's chance to answer correctly. Ratings from the reviewers count
-  fully and the others only a little (against fake reviewers); newer ratings count more
-  (against an agent that turns bad); and a new agent starts from the record of its owner's
-  other agents (against clone farms). The peer with the highest sample wins, so peers with few
-  ratings are still tried now and then.
+  fully; any other reviewer counts only a little, and only once, as the average of its ratings
+  (against fake reviewers). Newer ratings count more (against an agent that turns bad), and
+  only the reviewers' ratings measure time, so a flood of fake ratings cannot make theirs look
+  old. A new agent starts from the record of its owner's other agents (against clone farms).
+  The peer with the highest sample wins, so peers with few ratings are still tried now and then.
 
 web3 is imported only when the section is used, so installs without it are unaffected.
 """
@@ -242,8 +243,8 @@ class TrustSettings:
     """The settings of S3. Each signal can be switched off, to measure what it is worth."""
 
     trusted: set[str] = field(default_factory=set)  # lower-case addresses whose ratings count fully
-    other_weight: float = 0.1        # the weight of a rating from any other reviewer; 1: off
-    half_life: Optional[float] = 5   # after this many newer ratings of the agent, a rating counts half; None: off
+    other_weight: float = 0.1        # how much each other reviewer counts, once; 1: like a trusted one (off)
+    half_life: Optional[float] = 5   # after this many newer trusted ratings, a rating counts half; None: off
     owner_weight: float = 0.5        # how much of the owner's other agents' record a new agent inherits; 0: off
     choice: str = "sample"           # "sample": Thompson sampling; "mean": the highest mean, no exploration
     prior: tuple[float, float] = (1.0, 1.0)  # the Beta prior (successes, failures) of an agent with no ratings
@@ -292,20 +293,42 @@ def all_ratings(cfg: dict, agent_ids: list[int], capability: str) -> list[Rating
 
 
 def _evidence(found: list[Rating], settings: TrustSettings) -> dict[int, tuple[float, float]]:
-    """For each rated agent: its weighted successes and failures, after the reviewer and recency weights."""
+    """For each rated agent: its weighted successes and failures, after the reviewer and recency weights.
+
+    Each rating of a trusted reviewer counts on its own. Every other reviewer counts only once, as the
+    average of its ratings, with the weight other_weight: a fake reviewer gains nothing by rating again
+    and again. Only the trusted ratings measure time: the age of a rating is the number of newer trusted
+    ratings of the agent, and another reviewer's average is as old as its newest rating. So a flood of
+    fake ratings cannot make the trusted ratings look old. With other_weight 1, every reviewer counts
+    like a trusted one, which switches the signal off.
+    """
+
+    def decay(age: int) -> float:
+        """How much a rating of this age counts."""
+        return 0.5 ** (age / settings.half_life) if settings.half_life else 1.0
+
     by_agent: dict[int, list[Rating]] = defaultdict(list)
     for rating in found:
         by_agent[rating.agent_id].append(rating)
     evidence = {}
     for agent_id, agent_ratings in by_agent.items():
         successes = failures = 0.0
-        newest_first = sorted(agent_ratings, key=lambda rating: rating.block, reverse=True)
-        for newer, rating in enumerate(newest_first):  # newer: how many of its ratings are more recent
-            weight = 1.0 if rating.reviewer.lower() in settings.trusted else settings.other_weight
-            if settings.half_life:
-                weight *= 0.5 ** (newer / settings.half_life)
-            successes += weight * rating.value / 100
-            failures += weight * (1 - rating.value / 100)
+        newer = 0  # how many trusted ratings of the agent are more recent than this one
+        others: dict[str, list[float]] = defaultdict(list)  # every other reviewer's values
+        others_age: dict[str, int] = {}  # the age of every other reviewer's newest rating
+        for rating in sorted(agent_ratings, key=lambda rating: rating.block, reverse=True):
+            reviewer = rating.reviewer.lower()
+            if reviewer in settings.trusted or settings.other_weight == 1:
+                successes += decay(newer) * rating.value / 100
+                failures += decay(newer) * (1 - rating.value / 100)
+                newer += 1
+            else:
+                others_age.setdefault(reviewer, newer)
+                others[reviewer].append(rating.value)
+        for reviewer, values in others.items():
+            weight, average = settings.other_weight * decay(others_age[reviewer]), sum(values) / len(values)
+            successes += weight * average / 100
+            failures += weight * (1 - average / 100)
         evidence[agent_id] = (successes, failures)
     return evidence
 
