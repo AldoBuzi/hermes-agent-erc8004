@@ -7,8 +7,8 @@ after a task. With an ``erc8004`` section in config.yaml:
 
 - the client tools find peers in the Identity Registry, with the skills that each peer's own
   Agent Card declares, in addition to the hand-written ``a2a_agents`` list;
-- ``a2a_delegate`` sends a task to the one peer that the selection strategy trusts most for
-  that skill;
+- ``a2a_delegate`` sends a task to the peer that the selection strategy trusts most for that
+  skill (S2, S3), or to two or three of them, and takes the reply that most of them gave (S5);
 - ``a2a_feedback`` writes a rating on-chain, signed with this agent's own wallet.
 
     erc8004:
@@ -20,15 +20,15 @@ after a task. With an ``erc8004`` section in config.yaml:
       reviewers: []                   # whose ratings count; empty means only this agent's own
       key_env: "ERC8004_PRIVATE_KEY"  # environment variable with the wallet's private key
       seed: 42                        # optional: repeatable random choices
-      strategy: S2                    # S2 (the default) or S3, see below
+      strategy: S2                    # S2 (the default), S3 or S5, see below
       delegate_only: false            # true hides a2a_call and a2a_orchestrate: every task uses the strategy
-      trust:                          # optional, S3 only: each key overrides one default
+      trust:                          # optional, S3 and S5: each key overrides one default
         other_weight: 0.1             # how much each reviewer not in reviewers counts, once, as its average
         half_life: 5                  # after this many newer ratings by reviewers, it counts half; null: off
         owner_weight: 0.5             # how much of its owner's record a new agent inherits; 0: off
         choice: sample                # sample (Thompson sampling) or mean (no exploration)
 
-The two strategies:
+The three strategies:
 
 - S2, plain reputation: the best average of the reviewers' ratings (getSummary). Peers that
   nobody has rated yet go first.
@@ -39,6 +39,10 @@ The two strategies:
   only the reviewers' ratings measure time, so a flood of fake ratings cannot make theirs look
   old. A new agent starts from the record of its owner's other agents (against clone farms).
   The peer with the highest sample wins, so peers with few ratings are still tried now and then.
+- S5, trust with a cross-check: S3 ranks the peers, and the task goes to the first two. When their
+  replies differ, or when one of them fails, the third is asked too. The reply that most of them
+  gave wins, and a tie goes to the peer that S3 trusts most. Replies are compared as text, so S5
+  suits tasks with one exact answer, such as an id, and not free text.
 
 web3 is imported only when the section is used, so installs without it are unaffected.
 """
@@ -49,7 +53,7 @@ import json
 import logging
 import random
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Optional
 
@@ -369,11 +373,37 @@ def choose_trust_aware(belief: dict[str, tuple[float, float]], rng: random.Rando
     return max(names, key=samples.__getitem__)
 
 
-_s3_choices = 0  # how many S3 choices this process has made
+def rank_trust_aware(belief: dict[str, tuple[float, float]], rng: random.Random, choice: str = "sample") -> list[str]:
+    """S5: every peer, the most trusted first, by one sample of its Beta distribution (or by its mean).
+
+    Ties are broken at random, never by name.
+    """
+    names = sorted(belief)
+    if choice == "mean":
+        score = {name: alpha / (alpha + beta) for name, (alpha, beta) in belief.items()}
+    else:
+        score = {name: rng.betavariate(*belief[name]) for name in names}
+    tie_break = {name: rng.random() for name in names}
+    return sorted(names, key=lambda name: (score[name], tie_break[name]), reverse=True)
+
+
+def settled(replies: list[str]) -> bool:
+    """True when S5 needs no other peer, because the first two replies are the same."""
+    return len(replies) >= 2 and replies[0] == replies[1]
+
+
+def majority(replies: list[str]) -> str:
+    """The reply that most peers gave. A tie goes to the earliest of them, which comes from the most trusted peer."""
+    counts = Counter(replies)
+    most = max(counts.values())
+    return next(reply for reply in replies if counts[reply] == most)
+
+
+_s3_choices = 0  # how many choices with S3's trust (S3 and S5) this process has made
 
 
 def _draws(cfg: dict, capability: str, found: list[Rating]) -> random.Random:
-    """The random generator for one S3 choice.
+    """The random generator for one choice with S3's trust (S3 and S5).
 
     Every Hermes session is a new process, and inside a session the ratings do not change until
     someone rates an answer. A generator seeded once per process would repeat the same numbers in
@@ -390,11 +420,15 @@ def _draws(cfg: dict, capability: str, found: list[Rating]) -> random.Random:
     return random.Random(f"{cfg['seed']}:{capability}:{len(found)}:{_s3_choices}")
 
 
-STRATEGIES = ("S2", "S3")
+STRATEGIES = ("S2", "S3", "S5")
+S5_PEERS = 3  # S5 asks the two most trusted peers, and the third only when it needs it (see settled)
 
 
-def pick(cfg: dict, peers: dict[str, dict], capability: str) -> tuple[str, str]:
-    """The peer to delegate to, by the strategy of the config (S2 by default), and a short note on its rating."""
+def pick(cfg: dict, peers: dict[str, dict], capability: str) -> list[tuple[str, str]]:
+    """The peers to ask, in order, by the strategy of the config (S2 by default), each with a note on its rating.
+
+    S2 and S3 choose one peer, and S5 up to three.
+    """
     strategy = str(cfg.get("strategy") or "S2").upper()
     agent_ids = [peer["agent_id"] for peer in peers.values()]
     if strategy == "S2":
@@ -402,15 +436,22 @@ def pick(cfg: dict, peers: dict[str, dict], capability: str) -> tuple[str, str]:
         rated = {name: by_id[peer["agent_id"]] for name, peer in peers.items()}
         name = choose(rated, random_source(cfg))
         count, average = rated[name]
-        return name, (f"rated {average:g}/100 by {count} rating(s)" if count else "not rated yet")
-    if strategy == "S3":
+        return [(name, f"rated {average:g}/100 by {count} rating(s)" if count else "not rated yet")]
+    if strategy in ("S3", "S5"):
         settings = trust_settings(cfg)
         found = all_ratings(cfg, agent_ids, capability)
         belief = beliefs(peers, found, settings)
-        name = choose_trust_aware(belief, _draws(cfg, capability, found), settings.choice)
-        alpha, beta = belief[name]
-        count = sum(rating.agent_id == peers[name]["agent_id"] for rating in found)
-        return name, f"trust {alpha / (alpha + beta):.2f} from {count} rating(s)"
+        rng = _draws(cfg, capability, found)
+        if strategy == "S3":
+            names = [choose_trust_aware(belief, rng, settings.choice)]
+        else:
+            names = rank_trust_aware(belief, rng, settings.choice)[:S5_PEERS]
+        chosen = []
+        for name in names:
+            alpha, beta = belief[name]
+            count = sum(rating.agent_id == peers[name]["agent_id"] for rating in found)
+            chosen.append((name, f"trust {alpha / (alpha + beta):.2f} from {count} rating(s)"))
+        return chosen
     raise ValueError(f"unknown strategy {strategy!r}; known: {', '.join(STRATEGIES)}")
 
 

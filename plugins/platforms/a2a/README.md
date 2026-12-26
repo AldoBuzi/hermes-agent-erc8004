@@ -49,7 +49,7 @@ Card, and the card's skills become the peer's capabilities. The file must name
 the same agent id, so an agent cannot borrow another agent's file. Two more
 tools appear:
 
-- `a2a_delegate(capability, message)` — send the task to the one peer that the
+- `a2a_delegate(capability, message)` — send the task to the peer that the
   selection strategy trusts most for that capability. With `strategy: S2` (the
   default), that is the best average rating in the Reputation Registry; peers
   that nobody has rated yet go first, and ties are broken at random. With
@@ -59,7 +59,11 @@ tools appear:
   ratings), newer ratings count more (and only the ratings of `reviewers`
   measure time), and a new agent starts from its owner's record. The peer with
   the highest sample wins, so peers with few ratings are still tried now and
-  then.
+  then. With `strategy: S5` (trust with a cross-check), S3 ranks the peers and
+  the task goes to the first two; when their replies differ, or one of them
+  fails, the third is asked too. The tool returns the reply that most of them
+  gave, and lists what each peer replied, so that each one can be rated. Replies
+  are compared as text, so S5 suits tasks with one exact answer, such as an id.
 - `a2a_feedback(agent, value, capability)` — write a rating from 0 to 100
   on-chain, signed with this agent's wallet, after checking the answer.
 
@@ -73,10 +77,10 @@ erc8004:
   reviewers: []                  # whose ratings count; empty: only this agent's own
   key_env: "ERC8004_PRIVATE_KEY" # env var with the private key of a TEST wallet
   seed: 42                       # optional: repeatable random choices
-  strategy: S2                   # S2 (plain average) or S3 (trust-aware)
+  strategy: S2                   # S2 (plain average), S3 (trust-aware) or S5 (S3 and a cross-check)
   delegate_only: false           # true hides a2a_call and a2a_orchestrate,
                                  # so every task goes through the strategy
-  trust:                         # optional, S3 only: each key overrides one default
+  trust:                         # optional, S3 and S5: each key overrides one default
     other_weight: 0.1            # how much each reviewer not in reviewers counts, once
     half_life: 5                 # after this many newer ratings by reviewers, a rating counts half
     owner_weight: 0.5            # how much of its owner's record a new agent inherits

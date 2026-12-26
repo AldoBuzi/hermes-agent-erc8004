@@ -2,7 +2,7 @@
 agents. Peers come from config.yaml ``a2a_agents: {name: {url, auth: {type: bearer, token}, timeout,
 capabilities}}``. Stdlib urllib; wire format is A2A v1.0 ``SendMessage`` (v0.3 replies still parse).
 With an ``erc8004`` section, peers also come from the ERC-8004 Identity Registry, a2a_delegate picks
-one by its on-chain reputation, and a2a_feedback rates it on-chain (see erc8004.py)."""
+one (or up to three) by on-chain reputation, and a2a_feedback rates a peer on-chain (see erc8004.py)."""
 
 from __future__ import annotations
 
@@ -299,8 +299,43 @@ def a2a_orchestrate(args: dict, **_: Any) -> str:
                      + [line for name, reply in results for line in (f"\n--- {name} ---", reply)])
 
 
+def _ask_and_vote(chosen: list[tuple[str, str]], peers: dict[str, dict], capability: str, message: str,
+                  context_id: str) -> str:
+    """S5: ask the chosen peers in order, stop as soon as the first two agree, and return the majority's reply."""
+    context_id = context_id or protocol.new_context_id()  # the same conversation id for every peer
+    replies: dict[str, str] = {}  # the reply of each peer that answered, the most trusted first
+    failures: dict[str, str] = {}
+    for name, _rating in chosen:
+        if erc8004.settled(list(replies.values())):
+            break
+        try:
+            reply, _ctx, state = _send_task(name, _peer_from_entry(peers[name]), message, context_id)
+            if state in protocol.TERMINAL_STATES - {protocol.STATE_COMPLETED}:  # its text explains a failure
+                raise ValueError(f"the task ended as {state}: {reply}")
+            replies[name] = reply.strip()
+        except Exception as e:
+            failures[name] = str(e)
+    rate_hint = f"a2a_feedback(agent='<name>', value=0-100, capability='{capability}')"
+    if not replies:
+        problems = "; ".join(f"{name}: {problem}" for name, problem in failures.items())
+        return (f"Error: all {len(failures)} peers failed — {problems}. "
+                f"Rate each failure with {rate_hint.replace('0-100', '0')}.")
+    best = erc8004.majority(list(replies.values()))
+    agree = sum(reply == best for reply in replies.values())
+    lines = [f"[delegate: {agree} of {len(replies)} replies are this one · context {context_id}]",
+             best or "(no text reply)", ""]
+    for name, rating in chosen:
+        if name in failures:
+            lines.append(f"- {name} · {rating} · failed: {failures[name]}")
+        elif name in replies:
+            verdict = "gave this reply" if replies[name] == best else f"replied: {replies[name]}"
+            lines.append(f"- {name} · {rating} · {verdict}")
+    return "\n".join([*lines, "", f"(Check this answer, then rate each peer: {rate_hint}.)"])
+
+
 def a2a_delegate(args: dict, **_: Any) -> str:
-    """Send a task to ONE on-chain peer with the capability: the one that the strategy (S2 or S3) trusts most."""
+    """Send a task to the on-chain peer with the capability that the strategy (S2 or S3) trusts most. With S5,
+    ask up to three peers and return the reply that most of them gave (see _ask_and_vote)."""
     capability = str(args.get("capability") or "").strip()
     raw = args.get("message") or args.get("task") or ""
     # Models often pass the message as an object: send it as JSON, which agents can read, not as Python text.
@@ -315,9 +350,12 @@ def a2a_delegate(args: dict, **_: Any) -> str:
                  if capability in peer["capabilities"]}
         if not peers:
             return f"Error: no agent in the ERC-8004 Identity Registry declares the capability '{capability}'."
-        name, rating = erc8004.pick(chain, peers, capability)
+        chosen = erc8004.pick(chain, peers, capability)
     except Exception as e:
         return f"Error: the ERC-8004 lookup failed — {e}."
+    if len(chosen) > 1:
+        return _ask_and_vote(chosen, peers, capability, message, context_id)
+    name, rating = chosen[0]
     rate_hint = f"a2a_feedback(agent='{name}', value=0-100, capability='{capability}')"
     try:
         reply, reply_ctx, state = _send_task(name, _peer_from_entry(peers[name]), message, context_id)
@@ -386,9 +424,10 @@ _TOOLS: dict[str, tuple[Any, str, dict, list[str]]] = {
                          "context_id": _str("Optional: shared context id for all peers.")},
                         ["capability", "message"]),
     "a2a_delegate": (a2a_delegate,
-                     "Send a task to the single best peer for a capability, chosen by its ERC-8004 on-chain "
-                     "reputation. Peers come from the ERC-8004 Identity Registry, and their capabilities from "
-                     "their own Agent Cards. After checking the reply, rate the peer with a2a_feedback.",
+                     "Send a task to the best peer for a capability, chosen by its ERC-8004 on-chain reputation. "
+                     "Some setups ask two or three peers and return the reply that most of them gave. Peers come "
+                     "from the ERC-8004 Identity Registry, and their capabilities from their own Agent Cards. After "
+                     "checking the reply, rate each peer that was asked with a2a_feedback.",
                      {"capability": _str("Capability (skill id) the task needs, e.g. 'flight-search'."),
                       "message": _str("The task to send to the chosen peer."),
                       "context_id": _str("Optional: context id from a prior reply, to continue the conversation.")},
