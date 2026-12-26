@@ -1,6 +1,6 @@
 """ERC-8004 additions to the a2a client tools. These tests need no blockchain.
 
-They cover the choice of a peer by rating (S2 and S3), the check that a registration file
+They cover the choice of a peer by rating (S2, S3 and S5), the check that a registration file
 points back to its agent, how on-chain peers join the hand-written ones, and the tools' input
 checks.
 """
@@ -129,7 +129,7 @@ class TestTrustAware(unittest.TestCase):
         peers = _peers(("fails#1", 1, "0xA"), ("other#2", 2, "0xB"), ("third#3", 3, "0xC"))
         cfg = {**CHAIN, "reviewers": [US], "seed": 42, "strategy": "S3"}
         with patch.object(erc, "_s3_choices", 0), patch.object(erc, "all_ratings", return_value=[]):
-            chosen = {erc.pick(cfg, peers, "flight-search")[0] for _ in range(10)}
+            chosen = {erc.pick(cfg, peers, "flight-search")[0][0] for _ in range(10)}
         self.assertGreater(len(chosen), 1)
 
     def test_pick_follows_the_strategy_of_the_config(self):
@@ -137,10 +137,40 @@ class TestTrustAware(unittest.TestCase):
         cfg = {**CHAIN, "reviewers": [US], "trust": {"half_life": None}}
         with patch.object(erc, "ratings", return_value={1: (2, 50.0)}), \
                 patch.object(erc, "all_ratings", return_value=_history(1, [100, 0])):
-            self.assertEqual(erc.pick(cfg, peers, "c"), ("a#1", "rated 50/100 by 2 rating(s)"))
-            self.assertEqual(erc.pick({**cfg, "strategy": "S3"}, peers, "c"), ("a#1", "trust 0.50 from 2 rating(s)"))
+            self.assertEqual(erc.pick(cfg, peers, "c"), [("a#1", "rated 50/100 by 2 rating(s)")])
+            self.assertEqual(erc.pick({**cfg, "strategy": "S3"}, peers, "c"), [("a#1", "trust 0.50 from 2 rating(s)")])
             with self.assertRaises(ValueError):
                 erc.pick({**cfg, "strategy": "S9"}, peers, "c")
+
+
+class TestHybrid(unittest.TestCase):
+    """S5: the order of the peers, and the vote on their replies."""
+
+    PEERS = _peers(("bad#1", 1, "0xA"), ("good#2", 2, "0xB"), ("fair#3", 3, "0xC"), ("new#4", 4, "0xD"))
+    FOUND = _history(1, [0] * 5) + _history(2, [100] * 5) + _history(3, [100, 100, 0])
+
+    def test_pick_returns_the_three_most_trusted_peers_in_order(self):
+        cfg = {**CHAIN, "reviewers": [US], "strategy": "S5", "trust": {"half_life": None, "choice": "mean"}}
+        with patch.object(erc, "all_ratings", return_value=self.FOUND):
+            self.assertEqual(erc.pick(cfg, self.PEERS, "c"),
+                             [("good#2", "trust 0.86 from 5 rating(s)"), ("fair#3", "trust 0.60 from 3 rating(s)"),
+                              ("new#4", "trust 0.50 from 0 rating(s)")])
+
+    def test_the_first_peer_is_the_one_that_s3_would_choose(self):
+        belief = erc.beliefs(self.PEERS, self.FOUND, erc.TrustSettings(trusted={US.lower()}))
+        for seed in range(20):
+            ranking = erc.rank_trust_aware(belief, random.Random(seed))
+            self.assertEqual(ranking[0], erc.choose_trust_aware(belief, random.Random(seed)))
+            self.assertEqual(sorted(ranking), sorted(self.PEERS))
+
+    def test_ties_are_not_broken_by_name(self):
+        belief = {"a#1": (1.0, 1.0), "z#2": (1.0, 1.0)}
+        first = {erc.rank_trust_aware(belief, random.Random(seed), "mean")[0] for seed in range(20)}
+        self.assertEqual(first, {"a#1", "z#2"})
+
+    def test_a_tie_in_the_vote_goes_to_the_most_trusted_peer(self):
+        self.assertEqual(erc.majority(["F1", "F2", "F2"]), "F2")
+        self.assertEqual(erc.majority(["F1", "F2", "F3"]), "F1")
 
 
 class TestAgentIdFromName(unittest.TestCase):
@@ -242,6 +272,43 @@ class TestToolsWithErc8004(unittest.TestCase):
                 patch.object(a2at, "_send_task", return_value=("ok", "ctx-1", "")):
             reply = a2at.a2a_delegate({"capability": "flight-search", "message": "Pisa to Rome"})
         self.assertIn("[delegate: flights#3 · trust 0.50 from 0 rating(s)", reply)
+
+    def _delegate_s5(self, *results):
+        """a2a_delegate with S5 and three peers. Each result is what one peer returns, or an exception.
+        Returns the tool's text and the names of the peers that were asked."""
+        found = {name: {"url": "http://y.invalid", "capabilities": ["flight-search"], "agent_id": number}
+                 for number, name in enumerate(("a#1", "b#2", "c#3"), start=1)}
+        with self._config({"erc8004": {**CHAIN, "strategy": "S5"}}), \
+                patch.object(erc, "discover_peers", return_value=found), \
+                patch.object(erc, "pick", return_value=[(name, "trust 0.50 from 0 rating(s)") for name in found]), \
+                patch.object(a2at, "_send_task", side_effect=list(results)) as send:
+            text = a2at.a2a_delegate({"capability": "flight-search", "message": "Pisa to Rome"})
+        self.assertEqual(len({call.args[3] for call in send.call_args_list}), 1)  # one context id for all of them
+        return text, [call.args[0] for call in send.call_args_list]
+
+    def test_s5_stops_when_the_first_two_peers_agree(self):
+        text, asked = self._delegate_s5(("F130", "ctx", ""), (" F130\n", "ctx", ""))
+        self.assertEqual(asked, ["a#1", "b#2"])
+        self.assertIn("[delegate: 2 of 2 replies are this one", text)
+        self.assertIn("]\nF130\n", text)
+
+    def test_s5_asks_a_third_peer_when_two_disagree_and_returns_the_majority(self):
+        text, asked = self._delegate_s5(("F999", "ctx", ""), ("F130", "ctx", ""), ("F130", "ctx", ""))
+        self.assertEqual(asked, ["a#1", "b#2", "c#3"])
+        self.assertIn("[delegate: 2 of 3 replies are this one", text)
+        self.assertIn("]\nF130\n", text)
+        self.assertIn("- a#1 · trust 0.50 from 0 rating(s) · replied: F999", text)
+
+    def test_s5_replaces_a_peer_that_fails(self):
+        for failure in (ConnectionError("down"), ("cannot do it", "ctx", "TASK_STATE_FAILED")):
+            text, asked = self._delegate_s5(failure, ("F130", "ctx", ""), ("F130", "ctx", "TASK_STATE_COMPLETED"))
+            self.assertEqual(asked, ["a#1", "b#2", "c#3"])
+            self.assertIn("[delegate: 2 of 2 replies are this one", text)
+            self.assertIn("- a#1 · trust 0.50 from 0 rating(s) · failed: ", text)
+
+    def test_s5_reports_when_every_peer_fails(self):
+        text, _ = self._delegate_s5(*[ConnectionError("down")] * 3)
+        self.assertTrue(text.startswith("Error: all 3 peers failed"), text)
 
     def test_feedback_checks_its_inputs(self):
         with self._config({"erc8004": CHAIN}):
